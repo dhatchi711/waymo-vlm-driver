@@ -11,6 +11,10 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 
 from waymo_open_dataset.protos import end_to_end_driving_data_pb2 as e2e_pb2
+import boto3
+
+s3 = boto3.client("s3")
+S3_BUCKET = "waymo-vlm-data"   # your bucket
 
 
 # ----------------------------
@@ -116,10 +120,11 @@ def parse_frame(frame: e2e_pb2.E2EDFrame, cfg: Config) -> dict:
 
 def process_tfrecord(path: str, cfg: Config, dst_dir: str):
     file_num = int(os.path.basename(path).split("-")[-3])
-    out_path = os.path.join(dst_dir, f"{cfg.split}_{file_num}.parquet")
+    out_local = os.path.join(dst_dir, f"{cfg.split}_{file_num}.parquet")
+    out_s3_key = f"{cfg.split}/{cfg.split}_{file_num}.parquet"
 
     ds = tf.data.TFRecordDataset([path], compression_type="")
-    writer = pq.ParquetWriter(out_path, schema=SCHEMA, compression="GZIP")
+    writer = pq.ParquetWriter(out_local, schema=SCHEMA, compression="GZIP")
 
     records = []
     for idx, raw in enumerate(ds.as_numpy_iterator()):
@@ -137,7 +142,16 @@ def process_tfrecord(path: str, cfg: Config, dst_dir: str):
         writer.write_batch(batch)
 
     writer.close()
-    print(f"[✓] wrote {out_path}")
+    print(f"[✓] wrote local {out_local}")
+
+    # Upload to S3
+    print(f"[↑] uploading to s3://{S3_BUCKET}/{out_s3_key}")
+    s3.upload_file(out_local, S3_BUCKET, out_s3_key)
+    print(f"[✓] uploaded")
+
+    # Delete local file to save space
+    os.remove(out_local)
+    print(f"[🗑] deleted local {out_local}")
 
 
 def worker_entry(args):
