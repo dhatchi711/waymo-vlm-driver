@@ -14,18 +14,14 @@ from waymo_open_dataset.protos import end_to_end_driving_data_pb2 as e2e_pb2
 import boto3
 
 s3 = boto3.client("s3")
-S3_BUCKET = "waymo-vlm-data"   # your bucket
+S3_BUCKET = "waymo-vlm-data"
 
-
-# ----------------------------
-# Config & Enums
-# ----------------------------
 
 @dataclass
 class Config:
-    split: str                # "train", "val", "test"
-    downsample: int = 4       # image downsampling factor
-    batch_size: int = 64      # parquet batch size
+    split: str
+    downsample: int = 4
+    batch_size: int = 64
     num_workers: int = max(mp.cpu_count() // 2, 1)
 
 
@@ -39,10 +35,6 @@ class Camera(Enum):
     REAR = 7
     REAR_RIGHT = 8
 
-
-# ----------------------------
-# Schema
-# ----------------------------
 
 def build_schema():
     base_fields = [
@@ -65,10 +57,6 @@ def build_schema():
 SCHEMA = build_schema()
 
 
-# ----------------------------
-# Frame & image helpers
-# ----------------------------
-
 def decode_and_downsample(image_bytes, factor: int) -> bytes:
     img = tf.io.decode_image(image_bytes).numpy()
     new_h = img.shape[0] // factor
@@ -85,25 +73,12 @@ def parse_frame(frame: e2e_pb2.E2EDFrame, cfg: Config) -> dict:
 
     rec["name"] = frame.frame.context.name
 
-    rec["past_pos"] = np.stack(
-        [frame.past_states.pos_x, frame.past_states.pos_y], axis=1
-    ).flatten().tolist()
-
-    rec["past_vel"] = np.stack(
-        [frame.past_states.vel_x, frame.past_states.vel_y], axis=1
-    ).flatten().tolist()
-
-    rec["past_acc"] = np.stack(
-        [frame.past_states.accel_x, frame.past_states.accel_y], axis=1
-    ).flatten().tolist()
-
-    rec["future_pos"] = np.stack(
-        [frame.future_states.pos_x, frame.future_states.pos_y], axis=1
-    ).flatten().tolist()
-
+    rec["past_pos"] = np.stack([frame.past_states.pos_x, frame.past_states.pos_y], axis=1).flatten().tolist()
+    rec["past_vel"] = np.stack([frame.past_states.vel_x, frame.past_states.vel_y], axis=1).flatten().tolist()
+    rec["past_acc"] = np.stack([frame.past_states.accel_x, frame.past_states.accel_y], axis=1).flatten().tolist()
+    rec["future_pos"] = np.stack([frame.future_states.pos_x, frame.future_states.pos_y], axis=1).flatten().tolist()
     rec["intent"] = frame.intent
 
-    # Camera images
     for img in frame.frame.images:
         if img.name == 0:
             continue
@@ -114,12 +89,23 @@ def parse_frame(frame: e2e_pb2.E2EDFrame, cfg: Config) -> dict:
     return rec
 
 
-# ----------------------------
-# TFRecord -> Parquet
-# ----------------------------
+def already_uploaded(split, num):
+    key = f"{split}/{split}_{num}.parquet"
+    try:
+        s3.head_object(Bucket=S3_BUCKET, Key=key)
+        return True
+    except:
+        return False
+
 
 def process_tfrecord(path: str, cfg: Config, dst_dir: str):
     file_num = int(os.path.basename(path).split("-")[-3])
+
+    # Skip if already uploaded
+    if already_uploaded(cfg.split, file_num):
+        print(f"[skip] val_{file_num}.parquet already in S3")
+        return
+
     out_local = os.path.join(dst_dir, f"{cfg.split}_{file_num}.parquet")
     out_s3_key = f"{cfg.split}/{cfg.split}_{file_num}.parquet"
 
@@ -127,31 +113,28 @@ def process_tfrecord(path: str, cfg: Config, dst_dir: str):
     writer = pq.ParquetWriter(out_local, schema=SCHEMA, compression="GZIP")
 
     records = []
-    for idx, raw in enumerate(ds.as_numpy_iterator()):
+    for raw in ds.as_numpy_iterator():
         frame = e2e_pb2.E2EDFrame()
         frame.ParseFromString(raw)
         records.append(parse_frame(frame, cfg))
 
         if len(records) >= cfg.batch_size:
-            batch = pa.RecordBatch.from_pylist(records, schema=SCHEMA)
-            writer.write_batch(batch)
+            writer.write_batch(pa.RecordBatch.from_pylist(records, schema=SCHEMA))
             records = []
 
     if records:
-        batch = pa.RecordBatch.from_pylist(records, schema=SCHEMA)
-        writer.write_batch(batch)
+        writer.write_batch(pa.RecordBatch.from_pylist(records, schema=SCHEMA))
 
     writer.close()
     print(f"[✓] wrote local {out_local}")
 
-    # Upload to S3
-    print(f"[↑] uploading to s3://{S3_BUCKET}/{out_s3_key}")
+    # Upload
     s3.upload_file(out_local, S3_BUCKET, out_s3_key)
-    print(f"[✓] uploaded")
+    print(f"[↑] uploaded to s3://{S3_BUCKET}/{out_s3_key}")
 
-    # Delete local file to save space
+    # Delete local parquet
     os.remove(out_local)
-    print(f"[🗑] deleted local {out_local}")
+    print(f"[🗑] deleted local parquet")
 
 
 def worker_entry(args):
@@ -159,10 +142,6 @@ def worker_entry(args):
     for path in chunk:
         process_tfrecord(path, cfg, dst_dir)
 
-
-# ----------------------------
-# Batch download commands
-# ----------------------------
 
 def build_gsutil_commands(split: str, src_dir: str):
     cmds = []
@@ -177,16 +156,11 @@ def build_gsutil_commands(split: str, src_dir: str):
     return cmds
 
 
-# ----------------------------
-# Main driver
-# ----------------------------
-
 def run(cfg: Config):
-    # We'll use /data on the EC2 (mounted volume)
     src_dir = "/data/waymo_open_dataset_end_to_end_camera_v_1_0_0"
     dst_dir = f"/data/waymo_open_dataset_end_to_end_camera_v_1_0_0_parquet_v0_1"
     if cfg.split in ("val", "test"):
-        dst_dir = f"{dst_dir}_{cfg.split}"
+        dst_dir += f"_{cfg.split}"
 
     os.makedirs(src_dir, exist_ok=True)
     os.makedirs(dst_dir, exist_ok=True)
@@ -198,40 +172,39 @@ def run(cfg: Config):
     for batch_idx, cmd in enumerate(cmds):
         print("\n=======================================")
         print(f"[batch {batch_idx}] downloading from GCS")
-        print(cmd)
         print("=======================================\n")
 
-        # Clear previous raw files
+        # Cleanup from previous batch
         os.system(f"rm -rf {src_dir}/*")
 
-        # Download new batch
+        # Download
         os.system(cmd)
 
-        # Collect tfrecord files
-        files = sorted(
-            glob.glob(os.path.join(src_dir, "*")),
-            key=lambda x: int(x.split("-")[-3])
-        )
-
-        # Split work across processes
-        chunks = np.array_split(files, cfg.num_workers)
-        tasks = [(list(chunk), cfg, dst_dir) for chunk in chunks if len(chunk) > 0]
+        # Gather files
+        files = sorted(glob.glob(os.path.join(src_dir, "*")),
+                       key=lambda x: int(x.split("-")[-3]))
 
         print(f"[batch {batch_idx}] processing {len(files)} files")
+
+        chunks = np.array_split(files, cfg.num_workers)
+        tasks = [(list(chunk), cfg, dst_dir) for chunk in chunks if chunk.size > 0]
 
         with mp.Pool(cfg.num_workers) as pool:
             pool.map(worker_entry, tasks)
 
         print(f"[✓] finished batch {batch_idx}")
 
-    print("\n[✓] all batches completed")
+        # Cleanup TFRecords
+        os.system(f"rm -rf {src_dir}/*")
+        print("[🗑] cleared TFRecords for this batch")
+
+    print("\n[✓] all batches completed!")
 
 
 if __name__ == "__main__":
     import argparse
-
     parser = argparse.ArgumentParser()
-    parser.add_argument("--split", type=str, required=True, help="train / val / test")
+    parser.add_argument("--split", type=str, required=True)
     args = parser.parse_args()
 
     cfg = Config(split=args.split)
